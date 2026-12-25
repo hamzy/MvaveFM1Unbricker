@@ -1330,6 +1330,38 @@ class ProtocolTests(Workdir):
         self.assertTrue(scsi.loader_running)
         dev.close()
 
+    def test_skip_retained_ram(self):
+        scsi = MockScsi(self.jl, fu.MockUboot(), self.blob)
+        scsi.retained = b"\x11" * 512
+        real_exec = scsi.execute
+        reads = []
+
+        def spy(cdb, out, din):
+            reads.append(bytes(cdb[:2]))
+            return real_exec(cdb, out, din)
+        scsi.execute = spy
+        dev = fu.open_real_device("/dev/sg9", self.jl, scsi=scsi, skip_retained=True)
+        self.assertNotIn(b"\xfd\x07", reads)
+        self.assertIsNone(dev.retained_ram)
+        self.assertTrue(scsi.loader_running)
+        dev.close()
+
+    def test_device_gone_during_upload_is_clear_error(self):
+        scsi = MockScsi(self.jl, fu.MockUboot(), self.blob)
+        real_exec = scsi.execute
+
+        def gone(cdb, out, din):
+            if cdb[0] != 0x12 and out is not None:
+                raise OSError(19, "No such device")
+            return real_exec(cdb, out, din)
+        scsi.execute = gone
+        with self.assertRaises(fu.UnbrickError) as cm:
+            fu.open_real_device("/dev/sg9", self.jl, scsi=scsi)
+        self.assertIn("--skip-retained-ram", str(cm.exception))
+        self.assertIn("nothing was written to the flash", str(cm.exception))
+        self.assertFalse(scsi.loader_running)
+        self.assertTrue(scsi.closed)
+
     def test_non_wl82_device_untouched(self):
         m = fu.MockUboot()
         scsi = MockScsi(self.jl, m, self.blob)

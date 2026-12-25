@@ -919,19 +919,28 @@ def install_macusb(args):
 
 def install_rtmidi(args):
     """python-rtmidi, for `softkey` only: a failure is a warning, not a failed setup."""
+    linux = sys.platform.startswith("linux")
     pip = [sys.executable, "-m", "pip", "install", "python-rtmidi"]
+    if linux:
+        # Linux needs no rtmidi (softkey falls back to raw ALSA), so take a wheel only:
+        # building from source needs the ALSA headers and fails noisily without them.
+        pip[4:4] = ["--only-binary", "python-rtmidi"]
     if args.no_pip:
         log.info("Skipping pip (--no-pip) for python-rtmidi too (only `softkey` needs it)")
     elif args.dry_run:
         log.info("DRY RUN: would run %s", " ".join(pip))
     else:
         log.info("Installing python-rtmidi (for `softkey`): %s", " ".join(pip))
-        res = subprocess.run(pip)
-        if res.returncode != 0:
+        res = subprocess.run(pip, **({"capture_output": True, "text": True} if linux else {}))
+        if res.returncode != 0 and linux:
+            log.debug("pip output:\n%s%s", res.stdout, res.stderr)
+            log.info("No python-rtmidi wheel for this Python; `softkey` will use raw ALSA "
+                     "(fine). To build it anyway: install the ALSA headers (e.g. `sudo apt "
+                     "install libasound2-dev`), then `%s -m pip install python-rtmidi`.",
+                     sys.executable)
+        elif res.returncode != 0:
             log.warning("WARNING: python-rtmidi could not be installed (exit %d). Everything "
-                        "but `softkey` works without it%s.", res.returncode,
-                        "; on Linux `softkey` uses raw ALSA instead"
-                        if sys.platform.startswith("linux") else "")
+                        "but `softkey` works without it.", res.returncode)
 
 
 def load_jlub(jl_dir: Path):
@@ -1007,16 +1016,27 @@ def upload_loader(jl, scsi, chipname="wl82"):
     address = spec["address"]
     log.debug("loader %s: %d bytes at 0x%X, block %d, cipher %s, host scramble %s",
               spec["file"], len(blob), address, block_size, cipher, crypt)
-    for off in range(0, len(blob), block_size):
-        block = blob[off:off + block_size]
-        if crypt:
-            block = jl.cipher_bytes(jl.jl_crc_cipher, block)
-        uboot.mem_write(address + off, block)
+    try:
+        for off in range(0, len(blob), block_size):
+            block = blob[off:off + block_size]
+            if crypt:
+                block = jl.cipher_bytes(jl.jl_crc_cipher, block)
+            uboot.mem_write(address + off, block)
+    except (OSError, jl.SCSIException) as e:
+        raise UnbrickError(LEFT_UBOOT_MESSAGE % ("uploading the USB loader (nothing was "
+                                                 "written to the flash)", e))
     try:
         uboot.mem_jump(spec["address"], LOADER_TARGET_SPI_NOR)
     except jl.SCSIException as e:
         raise UnbrickError("failed to start the USB loader: %s" % e)
     log.info("USB loader uploaded and running (%s, 0x%X)", spec["file"], spec["address"])
+
+
+LEFT_UBOOT_MESSAGE = (
+    "the FM-1 stopped answering while %s: %s. It most likely left ROM boot mode and "
+    "restarted its normal firmware (lsusb shows `FM-1` again instead of WL80UBOOT). Put it "
+    "back with `softkey` (or by hand), then run the command again; if it drops out right "
+    "after \"Could not read the retained RAM\" again, add --skip-retained-ram")
 
 
 def read_retained_ram(jl, scsi):
@@ -1090,7 +1110,7 @@ def save_retained_ram(dev: Fm1Device, outdir: Path):
     return path
 
 
-def open_real_device(path, jl, scsi=None, wait=10.0) -> Fm1Device:
+def open_real_device(path, jl, scsi=None, wait=10.0, skip_retained=False) -> Fm1Device:
     if scsi is None:
         if jl.SCSIDev is None:
             raise UnbrickError(MACOS_MESSAGE, EXIT_UNSUPPORTED)
@@ -1116,7 +1136,10 @@ def open_real_device(path, jl, scsi=None, wait=10.0) -> Fm1Device:
                               "Not touching it." % (path, vendor, DEVICE_VENDOR))
         retained = None
         if product == DEVICE_PRODUCT:
-            retained = read_retained_ram(jl, scsi)
+            if skip_retained:
+                log.info("Skipping the retained RAM read (--skip-retained-ram)")
+            else:
+                retained = read_retained_ram(jl, scsi)
             upload_loader(jl, scsi, vendor.lower())
         else:
             log.info("Device does not report %s; checking whether the loader already runs",
@@ -1181,7 +1204,7 @@ def connect(args) -> Fm1Device:
         log.info("Candidate   %s  %s", c["path"], c["description"])
     path = select_device(args.device, candidates, args.i_know)
     check_privileges(path)
-    return open_real_device(path, jl)
+    return open_real_device(path, jl, skip_retained=getattr(args, "skip_retained_ram", False))
 
 
 def check_identity(dev: Fm1Device, i_know=False):
@@ -2440,6 +2463,9 @@ def build_parser():
                         help="override the chip key / flash ID / identity checks")
     common.add_argument("--jl-dir", default=str(DEFAULT_JL_DIR),
                         help="jl-uboot-tool folder (default: %(default)s)")
+    common.add_argument("--skip-retained-ram", action="store_true",
+                        help="do not read the retained RAM (a diagnostic) before uploading "
+                             "the loader: for a unit that resets out of ROM boot mode on it")
     common.add_argument("--log-dir", default="logs", help="log folder (default: ./logs)")
     common.add_argument("--mock-image", help="dry run: seed the mock flash from a 1 MiB file")
     common.add_argument("--mock-flaky", choices=["read", "write", "write-always"],

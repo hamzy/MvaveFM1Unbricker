@@ -124,7 +124,9 @@ firmware.
 Options for every command: `--dry-run` (use a mock FM-1: never opens or writes real
 hardware), `--device PATH` (`\\.\PhysicalDriveN` or `/dev/sgN`, only if the scan cannot decide),
 `--i-know` (override the chip key / flash ID / identity checks: do not use it unless you know
-why). Dry runs can inject faults: `--mock-flaky read|write|write-always`.
+why), `--skip-retained-ram` (do not read the retained RAM before the loader upload: for a
+unit that drops out of ROM boot mode on that read and comes back as a normal `FM-1`). Dry runs
+can inject faults: `--mock-flaky read|write|write-always`.
 
 Exit codes: 0 done, 1 refused or failed with nothing written, 2 unsupported platform,
 3 the write could not be verified (**do not power off**, run `restore` again; after
